@@ -366,6 +366,15 @@ def build(parser, args, os_mount):
                 add_user(scratch / DSLOCAL, *args.user.split(':', 1), real_name=args.real_name)
             link_template_directories(scratch)
             kept, linked = link_template_files(scratch)
+            for name in ('.GlobalPreferences.plist', 'com.apple.windowserver.plist'):
+                p = scratch / 'Library/Preferences' / name
+                vals = plistlib.loads(p.read_bytes()) if p.is_file() else {}
+                vals.update({
+                    'CAEnableDeepFramebuffer': False,
+                    'CAEnableFramebufferCompression': False,
+                    'CAEnableIOSurfaceCompression': False,
+                })
+                write_root(p, plistlib.dumps(vals, fmt=plistlib.FMT_BINARY), 0o644)
             if args.skip_setup:   # after the links: Library/Managed Preferences is not kept as real files otherwise
                 write_root(scratch / SETUP_SKIP, plistlib.dumps({'SkipSetupItems': SETUP_SKIP_ITEMS}, fmt=plistlib.FMT_XML), 0o644)
             if args.user:         # after the links, as real files ('Users/' is kept)
