@@ -11,7 +11,7 @@ changes.
 Has not run on hardware.
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -498,12 +498,65 @@
+@@ -498,12 +498,95 @@
  
  extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;   /* the timebase's scale (below, timebase-hz) */
  
@@ -23,6 +23,8 @@ Has not run on hardware.
 + * CNTVCTSS_EL0 path, which is not taken with the type this kernel then publishes (USER_TIMEBASE_SPEC). A copy of the routine
 + * that is not found whole inside one page stays as it is and reads the unscaled counter.
 + */
++extern uint64_t ml_timebase_scale_mul;
++
 +bool ml_timebase_user_scaled(void);
 +bool
 +ml_timebase_user_scaled(void)
@@ -32,7 +34,7 @@ Has not run on hardware.
 +		uint32_t value = 0;
 +		asked = PE_parse_boot_argn("timebase-user", &value, sizeof(value)) && value == 1;
 +	}
-+	return asked > 0 && ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4;
++	return asked > 0 && ((ml_timebase_scale_num == 5 && ml_timebase_scale_den == 4) || ml_timebase_scale_mul != 0);
 +}
 +
 +volatile uint32_t ml_timebase_user_fixups = 0;   /* routines changed since boot */
@@ -49,6 +51,34 @@ Has not run on hardware.
 +
 +	if (!ml_timebase_user_scaled()) {
 +		return 0;
++	}
++	if (ml_timebase_scale_mul != 0) {
++		/* ... ret; ldr x1,[x3]; mrs x0,cntvctss_el0; ldr x2,[x3]; cmp x1,x2; b.ne 1b; add x0,x0,x1; ret */
++		static const uint32_t routine15[15] = {
++			0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000, 0xd65f03c0,
++			0xf9400061, 0xd53be0c0, 0xf9400062, 0xeb02003f, 0x54ffff81, 0x8b010000, 0xd65f03c0
++		};
++		const uint64_t mul = ml_timebase_scale_mul;
++		const uint32_t rewrite[7] = {
++			0xd2800002 | (uint32_t)((mul & 0xffff) << 5),           /* movz x2, #mul[15:0] */
++			0xf2a00002 | (uint32_t)(((mul >> 16) & 0xffff) << 5),   /* movk x2, #mul[31:16], lsl #16 */
++			0xf2c00002 | (uint32_t)(((mul >> 32) & 0xffff) << 5),   /* movk x2, #mul[47:32], lsl #32 */
++			0xf2e00002 | (uint32_t)(((mul >> 48) & 0xffff) << 5),   /* movk x2, #mul[63:48], lsl #48 */
++			0x9bc27c00,                                             /* umulh x0, x0, x2 */
++			0x8b010000,                                             /* add x0, x0, x1 */
++			0xd65f03c0,                                             /* ret */
++		};
++		for (unsigned int i = 0; i + 15 <= PAGE_SIZE / sizeof(uint32_t); i++) {
++			if (words[i] != routine15[0] || memcmp(&words[i], routine15, sizeof(routine15)) != 0) {
++				continue;
++			}
++			memcpy(&words[i + 6], rewrite, sizeof(rewrite));
++			changed++;
++		}
++		if (changed) {
++			ml_timebase_user_fixups = ml_timebase_user_fixups + changed;
++		}
++		return changed;
 +	}
 +	for (unsigned int i = 0; i + 10 <= PAGE_SIZE / sizeof(uint32_t); i++) {
 +		if (words[i] != routine[0] || memcmp(&words[i], routine, sizeof(routine)) != 0) {
@@ -79,6 +109,63 @@ Has not run on hardware.
  	}
  #if HAS_ACNTVCT
  	return USER_TIMEBASE_NOSPEC_APPLE;
+@@ -2482,6 +2565,9 @@
+ uint32_t ml_timebase_scale_num = 1, ml_timebase_scale_den = 1;
+ uint32_t ml_timebase_scale_den_shift = 0;
+ uint64_t ml_timebase_scale_num_inverse = 0;
++/* num < den: ceil(num * 2^64 / den), and the counters below which its product's high half is floor(counter * num / den). */
++uint64_t ml_timebase_scale_mul = 0;
++uint64_t ml_timebase_scale_mul_limit = 0;
+ 
+ static inline bool
+ timebase_scaled(void)
+@@ -2503,6 +2589,10 @@
+ 		/* den is 1 << shift: the quotient is a shift and the remainder a mask. */
+ 		return (counter >> shift) * num + (((counter & (den - 1)) * num) >> shift);
+ 	}
++	if (__probable(counter < ml_timebase_scale_mul_limit)) {
++		/* The same multiplication as userspace's read (ml_timebase_user_fixup): no division on the hot path. */
++		return (uint64_t)(((__uint128_t)counter * ml_timebase_scale_mul) >> 64);
++	}
+ 	return counter / den * num + counter % den * num / den;
+ }
+ 
+--- a/pexpert/arm/pe_identify_machine.c
++++ b/pexpert/arm/pe_identify_machine.c
+@@ -41,6 +41,8 @@
+ extern uint32_t ml_timebase_scale_num, ml_timebase_scale_den;
+ extern uint32_t ml_timebase_scale_den_shift;            /* log2(den), or 64 when den is not a power of two */
+ extern uint64_t ml_timebase_scale_num_inverse;          /* ceil(2^64 / num), or 0 when num is 1 */
++extern uint64_t ml_timebase_scale_mul;                  /* ceil(num * 2^64 / den) when num < den, else 0 */
++extern uint64_t ml_timebase_scale_mul_limit;            /* 2^64 / den rounded down when num < den, else 0 */
+ static void
+ native_virtual_timebase(void)
+ {
+@@ -68,6 +70,24 @@
+ 
+ 	ml_timebase_scale_den_shift = (den & (den - 1)) == 0 ? (uint32_t)__builtin_ctz(den) : 64;
+ 	ml_timebase_scale_num_inverse = num > 1 ? UINT64_MAX / num + 1 : 0;
++	if (num < den) {
++		/*
++		 * ceil(num * 2^64 / den) by long division (num < den < 2^16: the quotient fits 64 bits, the remainder 17). With
++		 * e = mul * den - num * 2^64 < den, counter * mul / 2^64 exceeds counter * num / den by counter * e / (den * 2^64),
++		 * below 1 / den for every counter below 2^64 / den: the high half of the product is floor(counter * num / den).
++		 */
++		uint64_t q = 0, r = num;
++		for (unsigned int bit = 0; bit < 64; bit++) {
++			r <<= 1;
++			q <<= 1;
++			if (r >= den) {
++				r -= den;
++				q |= 1;
++			}
++		}
++		ml_timebase_scale_mul = q + (r != 0);
++		ml_timebase_scale_mul_limit = UINT64_MAX / den;
++	}
+ 	ml_timebase_scale_num = num;
+ 	ml_timebase_scale_den = den;
+ 	gPEClockFrequencyInfo.timebase_frequency_hz = target;
 --- a/osfmk/vm/vm_fault.c
 +++ b/osfmk/vm/vm_fault.c
 @@ -8956,6 +8956,12 @@

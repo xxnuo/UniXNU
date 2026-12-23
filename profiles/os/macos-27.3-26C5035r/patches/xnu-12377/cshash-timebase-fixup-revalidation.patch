@@ -31,41 +31,74 @@ diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
  			    page_offset, data, size, hashtype, &mdctx);
  		}
  		hashtype->cs_final(actual_hash, &mdctx);
-@@ -7168,6 +7170,110 @@
+@@ -7168,6 +7170,143 @@
  STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, cs_text_fixup_init);
  
  /*
-+ * Match and restore the exact 10-word sequence written in place by ml_timebase_user_fixup()
-+ * (osfmk/arm64/machine_routines.c) when timebase-user=1 with a 5/4 scaled timebase.
++ * Match the sequence ml_timebase_user_fixup() (osfmk/arm64/machine_routines.c) writes in place with timebase-user=1, and
++ * answer how many words from word 6 of the routine it changed (0: no rewritten routine at `at`). Two forms:
++ * - the 5/4 scale: 10 words matched, 3 changed (add x0,x0,x0,lsr #2; add x0,x0,x1; ret);
++ * - a scale below one (31.25 MHz counter, 24 MHz timebase: 96/125): 15 words matched, 7 changed over the dead CNTVCTSS_EL0
++ *   path (movz/movk x2 = ceil(num * 2^64 / den); umulh x0,x0,x2; add x0,x0,x1; ret). The multiplier's immediates are not
++ *   compared: the fixed words around them identify the routine.
++ * ml_timebase_user_fixup only rewrites whole routines inside one PAGE_SIZE page.
 + */
-+static bool
++static size_t
 +cs_timebase_fixup_match_at(memory_object_offset_t offset, const uint8_t *source,
 +    size_t length, size_t at)
 +{
 +#if defined(__arm64__) || defined(CS_TIMEBASE_FIXUP_HOST_TEST)
-+	static const uint32_t patched[10] = {
-+		0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f,
-+		0x54ffff81, 0x8b400800, 0x8b010000, 0xd65f03c0, 0xd53be0c0,
++	static const uint32_t head[6] = {
++		0xd5033fdf, 0xf9400061, 0xd53be040, 0xf9400062, 0xeb02003f, 0x54ffff81,
 +	};
-+	if (at > length || length - at < sizeof(patched)) {
-+		return false;
++	static const uint32_t tail_5_4[4] = {
++		0x8b400800, 0x8b010000, 0xd65f03c0, 0xd53be0c0,
++	};
++	/* movz x2,#i; movk x2,#i,lsl #16; movk x2,#i,lsl #32; movk x2,#i,lsl #48 (immediate bits masked) */
++	static const uint32_t mov_x2[4] = {
++		0xd2800002, 0xf2a00002, 0xf2c00002, 0xf2e00002,
++	};
++	/* umulh x0,x0,x2; add x0,x0,x1; ret; then the unchanged add x0,x0,x1; ret of the CNTVCTSS_EL0 path */
++	static const uint32_t tail_mul[5] = {
++		0x9bc27c00, 0x8b010000, 0xd65f03c0, 0x8b010000, 0xd65f03c0,
++	};
++	uint32_t w[15];
++
++	if (at > length) {
++		return 0;
 +	}
-+	/* ml_timebase_user_fixup only rewrites whole 10-word routines inside one PAGE_SIZE page. */
-+	if (((uint64_t)(offset + at) & (uint64_t)PAGE_MASK) + sizeof(patched) > PAGE_SIZE) {
-+		return false;
++	const size_t in_page = (size_t)(PAGE_SIZE - ((uint64_t)(offset + at) & (uint64_t)PAGE_MASK));
++	const size_t avail = MIN(length - at, in_page);
++	if (avail < 10 * sizeof(uint32_t)) {
++		return 0;
 +	}
-+	uint32_t first_word = 0;
-+	memcpy(&first_word, source + at, sizeof(first_word));
-+	if (first_word != patched[0]) {
-+		return false;
++	memcpy(&w[0], source + at, sizeof(w[0]));
++	if (w[0] != head[0]) {
++		return 0;
 +	}
-+	return memcmp(source + at, patched, sizeof(patched)) == 0;
++	const size_t have = MIN(avail, sizeof(w));
++	memcpy(w, source + at, have);
++	if (memcmp(w, head, sizeof(head)) != 0) {
++		return 0;
++	}
++	if (memcmp(&w[6], tail_5_4, sizeof(tail_5_4)) == 0) {
++		return 3;
++	}
++	if (have < sizeof(w)) {
++		return 0;
++	}
++	for (unsigned int i = 0; i < 4; i++) {
++		if ((w[6 + i] & 0xffe0001fU) != mov_x2[i]) {
++			return 0;
++		}
++	}
++	return memcmp(&w[10], tail_mul, sizeof(tail_mul)) == 0 ? 7 : 0;
 +#else
 +	(void)offset;
 +	(void)source;
 +	(void)length;
 +	(void)at;
-+	return false;
++	return 0;
 +#endif
 +}
 +
@@ -98,17 +131,17 @@ diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
 +    size_t length, size_t start, size_t part, uint8_t *snapshot)
 +{
 +#if defined(__arm64__) || defined(CS_TIMEBASE_FIXUP_HOST_TEST)
-+	static const uint32_t original_tail[3] = {
-+		0x8b010000, 0xd65f03c0, 0xf9400061,
++	/* Words 6.. of the routine as signed: the 5/4 rewrite changed the first 3, the multiplying one all 7. */
++	static const uint32_t original_tail[7] = {
++		0x8b010000, 0xd65f03c0, 0xf9400061, 0xd53be0c0, 0xf9400062, 0xeb02003f, 0x54ffff81,
 +	};
 +	const size_t routine_bytes = 10 * sizeof(uint32_t);
 +	const size_t tail_off = 6 * sizeof(uint32_t);
-+	const size_t tail_bytes = sizeof(original_tail);
-+	const size_t tail_end_off = tail_off + tail_bytes;
++	const size_t tail_end_max = tail_off + sizeof(original_tail);
 +	if (length < routine_bytes) {
 +		return;
 +	}
-+	size_t scan_start = start > tail_end_off ? start - tail_end_off : 0;
++	size_t scan_start = start > tail_end_max ? start - tail_end_max : 0;
 +	const size_t rem = (size_t)((offset + scan_start) & 3ULL);
 +	if (rem != 0) {
 +		scan_start += 4 - rem;
@@ -118,12 +151,12 @@ diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
 +	for (size_t at = scan_start;
 +	    at <= max_at && at + tail_off < start + part;
 +	    at += sizeof(uint32_t)) {
-+		if (at + tail_end_off <= start ||
-+		    !cs_timebase_fixup_match_at(offset, source, length, at)) {
++		const size_t changed = cs_timebase_fixup_match_at(offset, source, length, at);
++		if (changed == 0 || at + tail_off + changed * sizeof(uint32_t) <= start) {
 +			continue;
 +		}
 +		const size_t mod_start = at + tail_off;
-+		const size_t mod_end = at + tail_end_off;
++		const size_t mod_end = at + tail_off + changed * sizeof(uint32_t);
 +		const size_t first = MAX(mod_start, start);
 +		const size_t last = MIN(mod_end, start + part);
 +		memcpy(snapshot + (first - start), orig_tail + (first - mod_start), last - first);

@@ -50,3 +50,16 @@ diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
  #  SECURITY_RELEASE = [ SECURITY_BASE ]
  #  SECURITY_DEV =     [ SECURITY_BASE config_setuid config_kas_info ]
  #  SECURITY_DEBUG =   [ SECURITY_BASE config_setuid config_kas_info ]
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1309,7 +1309,8 @@
+ #if HAS_CLUSTER
+ 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
+ #else
+-		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
++		uint32_t phys_cluster_id = (uint32_t)ml_readprop(child, "die-cluster-id",
++		    (cpu->cluster_type == CLUSTER_TYPE_P));
+ #endif
+ 		assert(phys_cluster_id <= MAX_CPU_CLUSTER_PHY_ID);
+ 		cpu->cluster_id = ((cluster_phys_to_logical[phys_cluster_id] == -1) ?

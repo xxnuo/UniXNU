@@ -426,6 +426,9 @@ def generate(dtb, config, *, unique_chip_id=None, data=False, trust=False, addon
             if kind not in (['E'], ['P']):
                 raise Error(f'{entry.name}: unixnu,cluster-type must be "E" or "P"')
             properties.append(('cluster-type', struct.pack('<I', ord(kind[0]))))
+        for prop in ('clock-frequency', 'bus-frequency', 'memory-frequency', 'die-cluster-id', 'cluster-core-id'):
+            if prop in entry.properties:
+                properties.append((prop, struct.pack('<I', entry.scalar(prop))))
         cpu_nodes.append(node(f'cpu{len(cpu_nodes)}', properties))
     if not cpu_nodes:
         raise Error('Hardware DTS requires an enabled boot CPU')
