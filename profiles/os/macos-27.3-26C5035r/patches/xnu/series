@@ -82,3 +82,6 @@ arch:../../../patches/xnu-12377/darwin26-shared-region.patch
 ../xnu-12377/macos-dyld-16k-image-alignment.patch
 ../xnu-12377/macos-bt-h4-prestop-pac-guard.patch
 ../xnu-12377/macos-materialize-library-apple.patch
+arch:../../../patches/xnu-12377/kqueue-wl-discover-only.patch
+arch:../../../patches/xnu-12377/jetsam-thread-wake-guard.patch
+arch:../../../patches/xnu-12377/rootvnode-union-refcount.patch
