@@ -268,3 +268,24 @@
   ```
 - 开源参考对齐：NVIDIA `nv-tegra`（`linux-nvgpu` 与 `open-gpu-doc`）、Mesa `NVK` + `NAK`、Linux 主线 `nova-core` / NVIDIA `open-gpu-kernel-modules`（后续 Thor `GB10B` `HalGspRm` 参考）、`DXMT` `airconv`（AIR 语义互逆校验）。
 - 已知环境保持项：`ssh gpu` 默认仍处于 Ubuntu 24.04（`BootCurrent: 0001`，无 `BootNext`），`BOOTAA64.efi`（`a848c03d...`）与 `extlinux.conf`（`dd273a83...`）未修改，`p17`/`p18` 未挂载，UEFI BIOS 保持 DeviceTree 模式。
+
+## 11. 全机桌面外设、60 GiB UMA 与性能演进基线（Boot #46–#119）
+
+在 Boot #45 桌面首通之后，完成了全机硬件适配、60 GiB 统一内存解锁与首轮图形/存储/CPU 性能优化：
+
+- **全机硬件外设**：
+  - USB xHCI 键鼠 HID（`OrinUsbXhci.cpp` + `DarwinBoot` XHCI keep-alive + `ArmDTPlatform` USB 电源树，缓存 `RTSOFF`/`MaxIntrs`）。
+  - 网络：RTL8125B 2.5GbE（`ethernet=1`）+ RTL8852BE Wi-Fi 6 / BT 5.2（`wifi=2` + `DarwinBoot` PCIe C5 keep-alive）。
+  - 音频与视频：Tegra234 HDA HDMI/DP 音频（`audio=1 audio-force-pin=1` + macOS HAL）及 `UniXNU-tegra234-video` Host1x/NVDEC/NVENC VideoToolbox 桥接（`orin-video=1`）。
+  - 平台/安全：BPMP 线程安全 IVC 握手、MAXN 3 簇 CPU 睿频 + PWM3 风扇温控、BPMP GPU 温度导出、确定性序列号/FairPlay 身份与 `AppleKeyStoreState` `2051df32`（macOS 27.3 keybag）。
+- **内存、CPU 与存储优化**：
+  - 启用 `memory-outside=1` 与 60 GiB RAM 压缩器调优，解锁全机 60 GiB UMA（GPU 统一显存 48 GiB / Metal 堆 32 GiB）。
+  - 恢复 XNU `-O2` 优化、通用 `umulh` 0-trap `timebase-user=1`、`armcpu-self-ipi=1`、3x4 簇拓扑、`serial=2`、`spotlight-off`、`native-rodata-segment`。
+  - `RamBlock` `kStagePool` 提至 32（QD32）；`UniXNU-tegra234-nvme` 加固小 DMA 与并发窗口（`tegra-nvme-queues=1` 实测 `0 EIO`、`2089 MB/s` 顺序写）。
+- **GPU 与显示进展及当前已知限制**：
+  - `UniXNU-nvidia-gpu`（`5c02aa4`）：64K 大页、`GmmuPtSlabPool`、零拷贝流式导入、nonstall-IRQ 等待、合并 L2/GMMU 刷新、硬件 PMU 空闲计数器利用率及 `AGXAccelerator PerformanceStatistics`。
+  - `NativeMetal`（`23ecd50`）：并行着色器编译、持久化 `.nmnak` 缓存、SM87 Ampere Tensor Core HMMA、16-SM `uint4` compute blit、GR draw batching 及未刷批次 BO/TIC 生命周期保护、50us 0-trap 自旋等待。
+  - 显示守护基线：因 `fb-gpu=1`（GA10B CE 写 UEFI GOP `0x1035e00000`）仍致物理 HDMI 黑屏/冻结，生产默认保持 `fb-gpu=0` + `legacy-gop-wc=1` + `vsync-fixed=1`；DCE R5 Stage2 零拷贝翻页（`NVC67E`）与硬件光标（`NVC67A`）保持 opt-in。
+- **已同步基线提交**：
+  - `UniXNU` (`jetson`): `faf4e9c` | `NativeMetal` (`jetson`): `23ecd50` | `GopFramebuffer` (`jetson`): `5a41d58` | `DarwinBoot` (`jetson`): `7514949` | `RamBlock` (`jetson`): `916b997`
+  - `UniXNU-orin`: `c607d41` | `UniXNU-nvidia-gpu`: `5c02aa4` | `UniXNU-tegra234-common`: `ff23fec` | `UniXNU-tegra234-nvme`: `e40c6d9` | `UniXNU-tegra234-video`: `56a4a98`
